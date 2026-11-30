@@ -560,8 +560,7 @@ uint64_t get_initial_read_position(const std::shared_ptr<audio::InputStreamConte
     }
 
     // Validate timestamp is not before stream started
-    const auto stream_start_ns = std::chrono::time_point_cast<std::chrono::nanoseconds>(stream_context->stream_start_time);
-    const int64_t stream_start_timestamp_ns = stream_start_ns.time_since_epoch().count();
+    const int64_t stream_start_timestamp_ns = stream_context->calculate_sample_timestamp(0).count();
     if (previous_timestamp < stream_start_timestamp_ns) {
         std::ostringstream buffer;
         buffer << "Requested timestamp is before stream started: stream started at " << stream_start_timestamp_ns
@@ -650,6 +649,7 @@ int AudioCallback(const void* inputBuffer,
     }
 
     ctx->last_callback_time_ns.store(static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const auto callback_time = std::chrono::system_clock::now();
 
     if (statusFlags & paInputOverflow) {
         ctx->input_overflow_count.fetch_add(1);
@@ -670,9 +670,14 @@ int AudioCallback(const void* inputBuffer,
         // first sample of the input buffer was captured,
         // synced with the clock of the device
         ctx->first_sample_adc_time = timeInfo->inputBufferAdcTime;
-        ctx->stream_start_time = std::chrono::system_clock::now();
+        ctx->stream_start_time = callback_time;
         ctx->first_callback_captured.store(true);
     }
+
+    // The first sample of this buffer is treated as captured now, the same
+    // convention that makes sample 0's time the time of the first callback.
+    ctx->record_clock_observation(ctx->get_write_position(),
+                                  std::chrono::duration_cast<std::chrono::nanoseconds>(callback_time.time_since_epoch()).count());
 
     const uint64_t total_samples = framesPerBuffer * ctx->info.num_channels;
 

@@ -855,6 +855,43 @@ TEST(GetInitialReadPosition, TimestampInFutureThrows) {
     }, std::invalid_argument);
 }
 
+// A device 135 ppm slow has captured 2.4 seconds less audio than the nominal
+// rate predicts after five hours. A request for audio from two seconds ago by
+// the system clock must still be served rather than rejected as in the future.
+TEST(GetInitialReadPosition, RecentTimestampIsServedAfterDeviceClockDrifts) {
+    const int sample_rate = 44100;
+    viam::sdk::audio_info info{viam::sdk::audio_codecs::PCM_16, sample_rate, 1};
+    auto ctx = std::make_shared<audio::InputStreamContext>(info, 30);
+
+    const auto five_hours = std::chrono::hours(5);
+    const auto now = std::chrono::system_clock::now();
+    ctx->stream_start_time = now - five_hours;
+    ctx->first_callback_captured.store(true);
+    const int64_t start_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(ctx->stream_start_time.time_since_epoch()).count();
+    const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
+
+    const double device_rate = sample_rate * (1.0 - 135e-6);
+    const int64_t callback_ns = 35'000'000;
+    uint64_t samples_captured = 0;
+    for (int64_t wall_ns = start_ns; wall_ns <= now_ns; wall_ns += callback_ns) {
+        samples_captured = static_cast<uint64_t>(static_cast<double>(wall_ns - start_ns) / 1e9 * device_rate);
+        ctx->record_clock_observation(samples_captured, wall_ns);
+        // Timestamps are only computed when someone reads, about once a second.
+        if ((wall_ns - start_ns) / callback_ns % 30 == 0) {
+            ctx->calculate_sample_timestamp(samples_captured);
+        }
+    }
+    ctx->total_samples_written.store(samples_captured);
+
+    const int64_t two_seconds_ago_ns = now_ns - 2'000'000'000;
+    uint64_t read_position = 0;
+    ASSERT_NO_THROW({ read_position = microphone::get_initial_read_position(ctx, two_seconds_ago_ns); });
+
+    const double seconds_behind_live = static_cast<double>(samples_captured - read_position) / sample_rate;
+    EXPECT_NEAR(seconds_behind_live, 2.0, 0.05);
+    EXPECT_NEAR(static_cast<double>(ctx->calculate_sample_timestamp(samples_captured).count() - now_ns), 0.0, 50e6);
+}
+
 TEST(GetInitialReadPosition, TimestampTooOldThrows) {
     viam::sdk::audio_info info{viam::sdk::audio_codecs::PCM_16, 48000, 2};
     auto ctx = std::make_shared<audio::InputStreamContext>(info, 30);
