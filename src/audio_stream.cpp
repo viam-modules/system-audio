@@ -7,27 +7,51 @@
 namespace audio {
 
 InputStreamContext::InputStreamContext(const vsdk::audio_info& audio_info, int buffer_duration_seconds)
-    : AudioBuffer(audio_info, buffer_duration_seconds), stream_start_time(), first_sample_adc_time(0.0), first_callback_captured(false) {}
+    : AudioBuffer(audio_info, buffer_duration_seconds),
+      stream_start_time(),
+      first_sample_adc_time(0.0),
+      first_callback_captured(false),
+      sample_clock_(audio_info.sample_rate_hz, audio_info.num_channels) {}
 
 std::chrono::nanoseconds InputStreamContext::calculate_sample_timestamp(uint64_t sample_number) noexcept {
-    // Convert sample_number to frame number (samples include all channels)
-    const uint64_t frame_number = sample_number / info.num_channels;
-    const uint64_t elapsed_ns = (frame_number * NANOSECONDS_PER_SECOND) / info.sample_rate_hz;
-
-    const auto elapsed_duration = std::chrono::nanoseconds(elapsed_ns);
-    const auto absolute_time = stream_start_time + elapsed_duration;
-
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(absolute_time.time_since_epoch());
+    discipline_clock();
+    return std::chrono::nanoseconds(sample_clock_.time_of(stream_start_ns(), sample_number));
 }
 
 uint64_t InputStreamContext::get_sample_number_from_timestamp(int64_t timestamp) noexcept {
-    auto stream_start_ns = std::chrono::time_point_cast<std::chrono::nanoseconds>(stream_start_time);
-    const int64_t stream_start_timestamp_ns = stream_start_ns.time_since_epoch().count();
+    discipline_clock();
+    return sample_clock_.sample_at(stream_start_ns(), timestamp);
+}
 
-    const int64_t elapsed_time_ns = timestamp - stream_start_timestamp_ns;
-    const double elapsed_seconds = static_cast<double>(elapsed_time_ns) / NANOSECONDS_PER_SECOND;
-    const uint64_t sample_number = static_cast<uint64_t>(elapsed_seconds * info.sample_rate_hz * info.num_channels);
-    return sample_number;
+void InputStreamContext::record_clock_observation(uint64_t sample_number, int64_t wall_ns) noexcept {
+    observation_sequence_.fetch_add(1);
+    observed_sample_.store(sample_number);
+    observed_wall_ns_.store(wall_ns);
+    observation_sequence_.fetch_add(1);
+}
+
+int64_t InputStreamContext::stream_start_ns() const noexcept {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(stream_start_time.time_since_epoch()).count();
+}
+
+void InputStreamContext::discipline_clock() noexcept {
+    // The callback finishes a write in nanoseconds, so a torn read clears on
+    // the next attempt; the bound only guards against spinning forever.
+    for (int attempt = 0; attempt < 100; ++attempt) {
+        const uint64_t before = observation_sequence_.load();
+        if (before == 0) {
+            return;
+        }
+        if (before % 2 != 0) {
+            continue;
+        }
+        const uint64_t sample = observed_sample_.load();
+        const int64_t wall_ns = observed_wall_ns_.load();
+        if (observation_sequence_.load() == before) {
+            sample_clock_.observe(stream_start_ns(), sample, wall_ns);
+            return;
+        }
+    }
 }
 
 OutputStreamContext::OutputStreamContext(const vsdk::audio_info& audio_info, int buffer_duration_seconds)
